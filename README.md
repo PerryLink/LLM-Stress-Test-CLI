@@ -58,6 +58,15 @@ poetry run llm-stress-test --url https://api.openai.com/v1/chat/completions \
 - `--timeout`: Request timeout in seconds (default: 30)
 - `--api-key`: API key (optional)
 - `--model`: Model name (default: "gpt-3.5-turbo")
+- `--request-usage/--no-request-usage`: Ask the server to include `usage` in the stream (default: enabled; disable for servers that reject `stream_options`)
+
+`--concurrency`, `--requests`, and `--timeout` must be positive integers.
+
+#### Metrics
+
+- **TTFT** is measured from the start of the request to the first SSE chunk with non-empty `delta.content`; role-only deltas are ignored.
+- **Token counts** come from `usage.completion_tokens` when the server returns it. If the server does not return usage, the tool falls back to counting content-bearing SSE chunks and prints a warning; that fallback is not an exact token count.
+- **Token/s** is total generated tokens divided by the summed latency of successful requests. It is shown in both the live dashboard and the final report.
 
 #### Output Example
 
@@ -79,8 +88,6 @@ poetry run llm-stress-test --url https://api.openai.com/v1/chat/completions \
 
 ```
 llm-stress-test-cli/
-├── .github/
-│   └── workflows/          # CI/CD workflows
 ├── src/
 │   └── llm_stress_test_cli/
 │       ├── __init__.py     # Package initialization
@@ -176,6 +183,15 @@ poetry run llm-stress-test --url https://api.openai.com/v1/chat/completions \
 - `--timeout`: 请求超时时间，秒（默认: 30）
 - `--api-key`: API密钥（可选）
 - `--model`: 模型名称（默认: "gpt-3.5-turbo"）
+- `--request-usage/--no-request-usage`: 请求服务端在流式响应中返回 `usage`（默认开启；不支持 `stream_options` 的服务可关闭）
+
+`--concurrency`、`--requests`、`--timeout` 必须为正整数。
+
+#### 指标口径
+
+- **TTFT** 从请求开始计时，到收到首个包含非空 `delta.content` 的 SSE 块为止；只有 `delta.role` 的块不计入。
+- **Token 数**优先使用服务端返回的 `usage.completion_tokens`；若服务端未返回，则退化为统计含内容的 SSE 块数，并在报告中给出警告，该值不是精确 token 数。
+- **Token/s** 为总生成 token 数除以成功请求的总耗时，实时仪表盘和最终报告都会输出。
 
 #### 输出示例
 
@@ -197,8 +213,6 @@ poetry run llm-stress-test --url https://api.openai.com/v1/chat/completions \
 
 ```
 llm-stress-test-cli/
-├── .github/
-│   └── workflows/          # CI/CD工作流
 ├── src/
 │   └── llm_stress_test_cli/
 │       ├── __init__.py     # 包初始化

@@ -19,6 +19,8 @@ class RequestMetrics:
     ttft: float = 0.0
     total_latency: float = 0.0
     tokens_generated: int = 0
+    token_source: Optional[str] = None  # "usage" | "chunks"
+    content_chunks: int = 0
     success: bool = False
     error: Optional[str] = None
 
@@ -27,7 +29,15 @@ class StressTestRunner:
     """压测运行器"""
 
     def __init__(self, url: str, concurrency: int, total_requests: int,
-                 prompt: str, timeout: int, api_key: str, model: str):
+                 prompt: str, timeout: int, api_key: str, model: str,
+                 request_usage: bool = True):
+        if concurrency < 1:
+            raise ValueError("concurrency must be >= 1")
+        if total_requests < 1:
+            raise ValueError("total_requests must be >= 1")
+        if timeout <= 0:
+            raise ValueError("timeout must be > 0")
+
         self.url = url
         self.concurrency = concurrency
         self.total_requests = total_requests
@@ -35,6 +45,7 @@ class StressTestRunner:
         self.timeout = timeout
         self.api_key = api_key
         self.model = model
+        self.request_usage = request_usage
         self.metrics: List[RequestMetrics] = []
         self.console = Console()
         self.completed = 0
@@ -52,9 +63,12 @@ class StressTestRunner:
             "messages": [{"role": "user", "content": self.prompt}],
             "stream": True,
         }
+        if self.request_usage:
+            payload["stream_options"] = {"include_usage": True}
 
         start_time = time.time()
         first_token_time = None
+        usage_tokens = None
 
         try:
             async with session.post(
@@ -79,18 +93,36 @@ class StressTestRunner:
 
                     try:
                         chunk = json.loads(data)
-                        if first_token_time is None:
-                            first_token_time = time.time()
-                            metric.ttft = first_token_time - start_time
-
-                        if 'choices' in chunk and len(chunk['choices']) > 0:
-                            delta = chunk['choices'][0].get('delta', {})
-                            if 'content' in delta:
-                                metric.tokens_generated += 1
                     except json.JSONDecodeError:
                         continue
 
+                    usage = chunk.get('usage')
+                    if isinstance(usage, dict):
+                        completion_tokens = usage.get('completion_tokens')
+                        if isinstance(completion_tokens, int) and completion_tokens >= 0:
+                            usage_tokens = completion_tokens
+
+                    choices = chunk.get('choices') or []
+                    if choices:
+                        delta = choices[0].get('delta') or {}
+                        content = delta.get('content')
+                        # TTFT is the first non-empty content token, not the
+                        # first SSE chunk (which is usually a role-only delta).
+                        if content:
+                            if first_token_time is None:
+                                first_token_time = time.time()
+                                metric.ttft = first_token_time - start_time
+                            metric.content_chunks += 1
+
                 metric.total_latency = time.time() - start_time
+                if usage_tokens is not None:
+                    metric.tokens_generated = usage_tokens
+                    metric.token_source = "usage"
+                else:
+                    # Fallback for servers that do not return usage: count
+                    # content-bearing chunks (rough estimate, flagged in report).
+                    metric.tokens_generated = metric.content_chunks
+                    metric.token_source = "chunks"
                 metric.success = True
 
         except asyncio.TimeoutError:
@@ -122,7 +154,7 @@ class StressTestRunner:
         if self.metrics:
             latencies = [m.total_latency for m in self.metrics if m.success]
             ttfts = [m.ttft for m in self.metrics if m.success and m.ttft > 0]
-            tokens = [m.tokens_generated for m in self.metrics if m.success]
+            token_stats = self._token_stats()
 
             if latencies:
                 p50 = calculate_percentile(latencies, 50)
@@ -135,17 +167,45 @@ class StressTestRunner:
                 avg_ttft = sum(ttfts) / len(ttfts)
                 table.add_row(f"TTFT平均: {format_latency(avg_ttft)}")
 
-            if tokens:
-                avg_tokens = sum(tokens) / len(tokens)
-                total_time = sum(latencies)
-                if total_time > 0:
-                    tokens_per_sec = sum(tokens) / total_time
-                    table.add_row(f"平均Token数: {avg_tokens:.1f} | Token/s: {tokens_per_sec:.1f}")
+            if token_stats["avg_tokens"] is not None:
+                source_label = (
+                    "usage"
+                    if token_stats["used_usage"] and not token_stats["chunk_fallback"]
+                    else "chunk 估算"
+                )
+                table.add_row(
+                    f"平均Token数: {token_stats['avg_tokens']:.1f} | "
+                    f"Token/s: {token_stats['tokens_per_sec']:.1f} ({source_label})"
+                )
 
             success_rate = calculate_success_rate(self.completed, self.success_count)
             table.add_row(f"成功率: {success_rate:.1f}%")
 
         return Panel(table, title="🚀 LLM压测仪表盘", border_style="cyan")
+
+    def _token_stats(self):
+        """汇总成功请求的 token 指标。"""
+        successful = [m for m in self.metrics if m.success]
+        tokens = [m.tokens_generated for m in successful]
+        latencies = [m.total_latency for m in successful]
+
+        if not tokens:
+            return {
+                "avg_tokens": None,
+                "tokens_per_sec": None,
+                "used_usage": False,
+                "chunk_fallback": False,
+            }
+
+        total_time = sum(latencies)
+        tokens_per_sec = sum(tokens) / total_time if total_time > 0 else 0.0
+        sources = {m.token_source for m in successful if m.token_source}
+        return {
+            "avg_tokens": sum(tokens) / len(tokens),
+            "tokens_per_sec": tokens_per_sec,
+            "used_usage": "usage" in sources,
+            "chunk_fallback": "chunks" in sources,
+        }
 
     async def run(self):
         """执行压测"""
@@ -186,3 +246,16 @@ class StressTestRunner:
 
             if ttfts:
                 self.console.print(f"\nTTFT平均: {format_latency(sum(ttfts) / len(ttfts))}")
+
+            token_stats = self._token_stats()
+            if token_stats["avg_tokens"] is not None:
+                self.console.print(f"\n平均Token数: {token_stats['avg_tokens']:.1f}")
+                self.console.print(
+                    f"Token/s: {token_stats['tokens_per_sec']:.1f} "
+                    "(总生成 token / 成功请求总耗时)"
+                )
+                if token_stats["chunk_fallback"]:
+                    self.console.print(
+                        "[yellow]注意: 服务端未返回 usage.completion_tokens，"
+                        "Token 数按含内容的 SSE chunk 估算，并非精确 token 数。[/yellow]"
+                    )
